@@ -1,4 +1,4 @@
-"""Preenche título, periódico, ano e resumo da PubMed em gold.referencias."""
+"""Preenche título, periódico, ano, resumo, tipos e DOI da PubMed em gold.referencias."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -21,6 +22,7 @@ TOOL = os.environ.get("NCBI_TOOL", "clinical_trials_gold")
 EMAIL = os.environ.get("NCBI_EMAIL", "")
 API_KEY = os.environ.get("NCBI_API_KEY", "")
 PAUSE_SECONDS = 0.1 if API_KEY else 0.34
+ATTEMPTS = 5
 
 
 def local(tag: str) -> str:
@@ -73,9 +75,35 @@ def abstract_of(article: ET.Element) -> str | None:
     return "\n\n".join(parts) or None
 
 
-def parse_articles(payload: bytes) -> dict[str, dict[str, str | int | None]]:
+def publication_types_of(article: ET.Element) -> list[str]:
+    types = find(article, "MedlineCitation/Article/PublicationTypeList")
+    if types is None:
+        return []
+    found: list[str] = []
+    for node in types:
+        value = text_of(node)
+        if local(node.tag) == "PublicationType" and value and value not in found:
+            found.append(value)
+    return found
+
+
+def doi_of(article: ET.Element) -> str | None:
+    ids = find(article, "PubmedData/ArticleIdList")
+    if ids is not None:
+        for node in ids:
+            if local(node.tag) == "ArticleId" and node.attrib.get("IdType") == "doi":
+                return text_of(node)
+    citation = find(article, "MedlineCitation/Article")
+    if citation is not None:
+        for node in citation:
+            if local(node.tag) == "ELocationID" and node.attrib.get("EIdType") == "doi":
+                return text_of(node)
+    return None
+
+
+def parse_articles(payload: bytes) -> dict[str, dict[str, Any]]:
     root = ET.fromstring(payload)
-    found: dict[str, dict[str, str | int | None]] = {}
+    found: dict[str, dict[str, Any]] = {}
     for article in root.iter():
         if local(article.tag) != "PubmedArticle":
             continue
@@ -87,11 +115,22 @@ def parse_articles(payload: bytes) -> dict[str, dict[str, str | int | None]]:
             "periodico": text_of(find(article, "MedlineCitation/Article/Journal/Title")),
             "ano": year_of(article),
             "resumo": abstract_of(article),
+            "tipos_publicacao": publication_types_of(article),
+            "doi": doi_of(article),
         }
     return found
 
 
-def fetch_batch(pmids: list[str]) -> dict[str, dict[str, str | int | None]]:
+def retry_wait(error: Exception, attempt: int) -> float:
+    if isinstance(error, HTTPError) and error.code == 429:
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        if retry_after and retry_after.isdigit():
+            return float(retry_after)
+        return 10.0 * (attempt + 1)
+    return 2.0 * (attempt + 1)
+
+
+def fetch_batch(pmids: list[str]) -> dict[str, dict[str, Any]]:
     form = {
         "db": "pubmed",
         "id": ",".join(pmids),
@@ -108,13 +147,13 @@ def fetch_batch(pmids: list[str]) -> dict[str, dict[str, str | int | None]]:
         method="POST",
     )
     last_error: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(ATTEMPTS):
         try:
             with urlopen(request, timeout=120) as response:
                 return parse_articles(response.read())
         except (HTTPError, URLError, ET.ParseError, TimeoutError) as error:
             last_error = error
-            time.sleep(2 * (attempt + 1))
+            time.sleep(retry_wait(error, attempt))
     raise RuntimeError(f"PubMed indisponível para o lote: {last_error}")
 
 
@@ -134,7 +173,7 @@ def pending_pmids(con: duckdb.DuckDBPyConnection) -> list[str]:
 def store_found(
     con: duckdb.DuckDBPyConnection,
     pmid: str,
-    record: dict[str, str | int | None],
+    record: dict[str, Any],
 ) -> None:
     con.execute(
         """
@@ -143,11 +182,22 @@ def store_found(
             periodico = ?,
             ano = ?,
             resumo = ?,
-            busca_status = 'ok'
+            tipos_publicacao = ?,
+            doi = ?,
+            busca_status = ?
         WHERE pmid = ?
           AND busca_status IN ('pendente', 'erro')
         """,
-        [record["titulo"], record["periodico"], record["ano"], record["resumo"], pmid],
+        [
+            record["titulo"],
+            record["periodico"],
+            record["ano"],
+            record["resumo"],
+            record["tipos_publicacao"],
+            record["doi"],
+            "ok" if record["resumo"] else "sem_resumo",
+            pmid,
+        ],
     )
 
 

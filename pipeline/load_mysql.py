@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pymysql
@@ -23,11 +25,52 @@ ENV_VARS = (
 )
 GROUPS = ("pilates", "fisioterapia", "mobilidade", "forca")
 EXAMPLE_CALL = (
-    "dor lombar",
+    "low back pain",
     "pilates,fisioterapia,mobilidade,forca",
     45,
     5,
 )
+TEXT_LIMIT = 65000
+
+# (coluna, tamanho máximo do texto no MySQL ou None)
+TABLES: dict[str, tuple[tuple[str, int | None], ...]] = {
+    "estudo": (
+        ("nct_id", 20),
+        ("brief_title", None),
+        ("brief_summary", None),
+        ("study_type", 64),
+        ("completion_date", None),
+        ("enrollment", None),
+        ("enrollment_type", 32),
+        ("randomizado", None),
+        ("minimum_age_years", None),
+        ("maximum_age_years", None),
+        ("gender", 32),
+        ("qtd_artigos_pubmed", None),
+        ("url", 255),
+        ("texto_busca", TEXT_LIMIT),
+        ("gold_at", None),
+    ),
+    "estudo_grupo": (
+        ("nct_id", 20),
+        ("grupo", 32),
+    ),
+    "referencia": (
+        ("nct_id", 20),
+        ("pmid", 16),
+        ("reference_type", 32),
+        ("prioridade", None),
+        ("titulo", None),
+        ("periodico", 512),
+        ("ano", None),
+        ("resumo", None),
+        ("tipos_publicacao", 1024),
+        ("doi", 255),
+        ("link_pubmed", 64),
+        ("busca_status", 16),
+    ),
+}
+BATCH = {"estudo": 500, "estudo_grupo": 1000, "referencia": 200}
 
 
 def require_env() -> dict[str, str]:
@@ -51,12 +94,11 @@ def require_env() -> dict[str, str]:
     }
 
 
-def comment_only(statement: str) -> bool:
-    for line in statement.splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("--"):
-            return False
-    return True
+def without_comments(statement: str) -> str:
+    lines = [
+        line for line in statement.splitlines() if not line.strip().startswith("--")
+    ]
+    return "\n".join(lines).strip()
 
 
 def sql_statements(script: str) -> list[str]:
@@ -65,11 +107,11 @@ def sql_statements(script: str) -> list[str]:
     statements: list[str] = []
 
     def flush() -> None:
-        statement = "\n".join(pending).strip()
+        statement = without_comments("\n".join(pending))
         pending.clear()
         if statement.endswith(delimiter):
             statement = statement[: -len(delimiter)].strip()
-        if statement and not comment_only(statement):
+        if statement:
             statements.append(statement)
 
     for line in script.splitlines():
@@ -89,6 +131,35 @@ def sql_statements(script: str) -> list[str]:
     return statements
 
 
+def split_schema(script: str) -> tuple[dict[str, str], list[str]]:
+    tables: dict[str, str] = {}
+    others: list[str] = []
+    pattern = re.compile(r"^CREATE TABLE IF NOT EXISTS (\w+)\s*\(", re.IGNORECASE)
+    for statement in sql_statements(script):
+        match = pattern.match(statement)
+        if match:
+            tables[match.group(1)] = statement
+        else:
+            others.append(statement)
+    unknown = set(tables) ^ set(TABLES)
+    if unknown:
+        raise SystemExit(
+            "schema_mysql.sql e load_mysql.py divergem nas tabelas: "
+            + ", ".join(sorted(unknown))
+        )
+    return tables, others
+
+
+def staging_ddl(name: str, statement: str) -> str:
+    return re.sub(
+        rf"^CREATE TABLE IF NOT EXISTS {name}\s*\(",
+        f"CREATE TABLE {name}_novo (",
+        statement,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+
+
 def fold(value: str | None) -> str:
     if not value:
         return ""
@@ -97,14 +168,7 @@ def fold(value: str | None) -> str:
     return " ".join(text.lower().split())
 
 
-def clip(value, size: int):
-    value = plain(value)
-    if isinstance(value, str) and len(value) > size:
-        return value[:size]
-    return value
-
-
-def plain(value):
+def plain(value: Any) -> Any:
     if isinstance(value, datetime) and value.tzinfo is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     if isinstance(value, bool):
@@ -112,220 +176,227 @@ def plain(value):
     return value
 
 
-def texto_busca(title: str | None, official: str | None, parts: list[str]) -> str:
+def clip(value: Any, size: int | None) -> Any:
+    value = plain(value)
+    if size is not None and isinstance(value, str) and len(value) > size:
+        return value[:size]
+    return value
+
+
+def as_rows(table: str, records: list[dict[str, Any]]) -> list[tuple]:
+    columns = TABLES[table]
+    return [
+        tuple(clip(record.get(name), size) for name, size in columns)
+        for record in records
+    ]
+
+
+def texto_busca(parts: list[str | None]) -> str:
     pieces: list[str] = []
     seen: set[str] = set()
-    for raw in (title, official, *parts):
+    for raw in parts:
         token = fold(raw)
         if token and token not in seen:
             seen.add(token)
             pieces.append(token)
-    return " ".join(pieces)[:65000]
+    return " ".join(pieces)
 
 
-def apply_schema(cur: pymysql.cursors.Cursor) -> None:
-    script = SCHEMA_PATH.read_text(encoding="utf-8")
-    for statement in sql_statements(script):
-        cur.execute(statement)
-
-
-def insert_rows(
-    cur: pymysql.cursors.Cursor,
-    sql: str,
-    rows: list[tuple],
-    size: int,
-) -> None:
-    for start in range(0, len(rows), size):
-        cur.executemany(sql, rows[start : start + size])
+def fetch_dicts(duck: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
+    cursor = duck.execute(sql)
+    names = [item[0] for item in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
 
 
 def load_gold(duck: duckdb.DuckDBPyConnection) -> dict[str, list[tuple]]:
-    estudos = duck.execute(
+    estudos = fetch_dicts(
+        duck,
         """
         SELECT
             nct_id,
             brief_title,
-            official_title,
             brief_summary,
             study_type,
-            phase,
-            overall_status,
-            start_date,
             completion_date,
-            primary_completion_date,
             enrollment,
+            enrollment_type,
+            randomizado,
             minimum_age_years,
             maximum_age_years,
             gender,
-            were_results_reported,
+            qtd_artigos_pubmed,
             url,
-            CAST(_gold_at AS TIMESTAMP) AS gold_at
+            CAST(_gold_at AS TIMESTAMP) AS gold_at,
+            list_transform(conditions, x -> x.name) AS condicoes,
+            list_transform(conditions, x -> x.name_normalized) AS condicoes_norm,
+            list_transform(interventions, x -> x.name) AS intervencoes,
+            mesh_terms,
+            grupos
         FROM gold.estudos
         ORDER BY nct_id
-        """
-    ).fetchall()
-    grupos = duck.execute(
-        """
-        SELECT nct_id, unnest AS grupo
-        FROM gold.estudos, unnest(termos_encontrados)
-        WHERE unnest IS NOT NULL
-        """
-    ).fetchall()
-    condicoes = duck.execute(
-        """
-        SELECT nct_id, unnest.name, unnest.name_normalized
-        FROM gold.estudos, unnest(conditions)
-        WHERE unnest.name IS NOT NULL OR unnest.name_normalized IS NOT NULL
-        """
-    ).fetchall()
-    intervencoes = duck.execute(
-        """
-        SELECT nct_id, unnest.intervention_type, unnest.name, unnest.description
-        FROM gold.estudos, unnest(interventions)
-        WHERE unnest.name IS NOT NULL
-           OR unnest.description IS NOT NULL
-           OR unnest.intervention_type IS NOT NULL
-        """
-    ).fetchall()
-    mesh = duck.execute(
-        """
-        SELECT nct_id, unnest.mesh_term, unnest.mesh_type, unnest.mesh_term_normalized
-        FROM gold.estudos, unnest(mesh_terms)
-        WHERE unnest.mesh_term IS NOT NULL OR unnest.mesh_term_normalized IS NOT NULL
-        """
-    ).fetchall()
-    referencias = duck.execute(
+        """,
+    )
+    referencias = fetch_dicts(
+        duck,
         """
         SELECT
             nct_id,
             pmid,
             reference_type,
-            citation,
+            prioridade,
             titulo,
             periodico,
             ano,
             resumo,
+            array_to_string(tipos_publicacao, '; ') AS tipos_publicacao,
+            doi,
+            link_pubmed,
             busca_status
         FROM gold.referencias
-        """
-    ).fetchall()
-    termos: dict[str, list[str]] = {}
-
-    def add_termo(nct_id: str, value: str | None) -> None:
-        if value:
-            termos.setdefault(nct_id, []).append(value)
-
-    for nct_id, nome, normalizado in condicoes:
-        add_termo(nct_id, nome)
-        add_termo(nct_id, normalizado)
-    for nct_id, termo, _tipo, normalizado in mesh:
-        add_termo(nct_id, termo)
-        add_termo(nct_id, normalizado)
-    for nct_id, _tipo, nome, _descricao in intervencoes:
-        add_termo(nct_id, nome)
-    estudo_rows = []
-    for row in estudos:
-        nct_id, title, official = row[0], row[1], row[2]
-        limits = {0: 20, 4: 64, 5: 64, 6: 32, 13: 32, 15: 255}
-        values = [
-            clip(value, limits[index]) if index in limits else plain(value)
-            for index, value in enumerate(row)
-        ]
-        values.append(texto_busca(title, official, termos.get(nct_id, [])))
-        estudo_rows.append(tuple(values))
-    grupo_rows = []
-    seen_grupos: set[tuple[str, str]] = set()
-    for nct_id, grupo in grupos:
-        key = (nct_id, grupo)
-        if key not in seen_grupos:
-            seen_grupos.add(key)
-            grupo_rows.append(key)
+        ORDER BY nct_id, prioridade, pmid
+        """,
+    )
+    article_titles: dict[str, list[str]] = {}
+    for ref in referencias:
+        if ref["titulo"]:
+            article_titles.setdefault(ref["nct_id"], []).append(ref["titulo"])
+    grupos: list[dict[str, Any]] = []
+    for estudo in estudos:
+        estudo["texto_busca"] = texto_busca(
+            [
+                estudo["brief_title"],
+                *(estudo["condicoes"] or []),
+                *(estudo["condicoes_norm"] or []),
+                *(estudo["mesh_terms"] or []),
+                *(estudo["intervencoes"] or []),
+                *article_titles.get(estudo["nct_id"], []),
+            ]
+        )
+        for grupo in dict.fromkeys(estudo["grupos"] or []):
+            grupos.append({"nct_id": estudo["nct_id"], "grupo": grupo})
     return {
-        "estudo": estudo_rows,
-        "grupo": grupo_rows,
-        "condicao": [
-            (row[0], plain(row[1]), clip(row[2], 512)) for row in condicoes
-        ],
-        "intervencao": [
-            (row[0], clip(row[1], 64), plain(row[2]), plain(row[3]))
-            for row in intervencoes
-        ],
-        "mesh": [
-            (row[0], plain(row[1]), clip(row[2], 64), clip(row[3], 512))
-            for row in mesh
-        ],
-        "referencia": [
-            (
-                row[0],
-                clip(row[1], 32),
-                clip(row[2], 32),
-                plain(row[3]),
-                plain(row[4]),
-                clip(row[5], 512),
-                plain(row[6]),
-                plain(row[7]),
-                clip(row[8], 32),
-            )
-            for row in referencias
-        ],
+        "estudo": as_rows("estudo", estudos),
+        "estudo_grupo": as_rows("estudo_grupo", grupos),
+        "referencia": as_rows("referencia", referencias),
     }
 
 
-def validate(
+def insert_sql(table: str) -> str:
+    columns = [name for name, _size in TABLES[table]]
+    marks = ", ".join(["%s"] * len(columns))
+    return f"INSERT INTO {table}_novo ({', '.join(columns)}) VALUES ({marks})"
+
+
+def insert_rows(cur: pymysql.cursors.Cursor, table: str, rows: list[tuple]) -> None:
+    sql = insert_sql(table)
+    size = BATCH[table]
+    for start in range(0, len(rows), size):
+        cur.executemany(sql, rows[start : start + size])
+
+
+def scalar(cur: pymysql.cursors.Cursor, sql: str) -> int:
+    cur.execute(sql)
+    return cur.fetchone()[0]
+
+
+def validate_staging(
     cur: pymysql.cursors.Cursor,
-    expected_total: int,
-    expected_groups: dict[str, int],
-) -> None:
-    cur.execute("SELECT COUNT(*) FROM estudo")
-    total = cur.fetchone()[0]
-    cur.execute(
-        """
-        SELECT grupo, COUNT(*)
-        FROM estudo_grupo
-        GROUP BY grupo
-        ORDER BY grupo
-        """
-    )
-    found = {grupo: total_grupo for grupo, total_grupo in cur.fetchall()}
-    cur.execute(
-        """
-        SELECT COUNT(*)
-        FROM estudo
-        WHERE overall_status IS NULL OR overall_status <> 'COMPLETED'
-        """
-    )
-    not_completed = cur.fetchone()[0]
-    cur.execute(
-        """
-        SELECT COUNT(*)
-        FROM estudo AS e
-        WHERE NOT EXISTS (
-            SELECT 1 FROM estudo_grupo AS g WHERE g.nct_id = e.nct_id
-        )
-        """
-    )
-    without_group = cur.fetchone()[0]
-    print(f"estudo: {total}")
-    for grupo in GROUPS:
-        print(f"{grupo}: {found.get(grupo, 0)}")
-    mismatches = []
-    if total != expected_total:
-        mismatches.append(f"estudo {total} em vez de {expected_total}")
-    if not_completed:
-        mismatches.append(f"{not_completed} estudos fora de COMPLETED")
-    if without_group:
-        mismatches.append(f"{without_group} estudos sem um dos quatro grupos")
-    for grupo in GROUPS:
+    tables: dict[str, list[tuple]],
+) -> list[str]:
+    expected_groups = {grupo: 0 for grupo in GROUPS}
+    group_index = [name for name, _size in TABLES["estudo_grupo"]].index("grupo")
+    for row in tables["estudo_grupo"]:
+        expected_groups[row[group_index]] = expected_groups.get(row[group_index], 0) + 1
+    mismatches: list[str] = []
+    for table, rows in tables.items():
+        total = scalar(cur, f"SELECT COUNT(*) FROM {table}_novo")
+        print(f"{table}: {total}")
+        if total != len(rows):
+            mismatches.append(f"{table} {total} em vez de {len(rows)}")
+    cur.execute("SELECT grupo, COUNT(*) FROM estudo_grupo_novo GROUP BY grupo")
+    found = dict(cur.fetchall())
+    for grupo in sorted(set(found) | set(expected_groups)):
         actual = found.get(grupo, 0)
         expected = expected_groups.get(grupo, 0)
-        if actual != expected:
+        print(f"{grupo}: {actual}")
+        if grupo not in GROUPS:
+            mismatches.append(f"grupo fora da gold: {grupo}")
+        elif actual != expected:
             mismatches.append(f"{grupo} {actual} em vez de {expected}")
-    extra = sorted(set(found) - set(GROUPS))
-    if extra:
-        mismatches.append("grupos fora da gold: " + ", ".join(extra))
-    if mismatches:
-        print("Falha na carga: " + "; ".join(mismatches), file=sys.stderr)
-        sys.exit(1)
+    without_group = scalar(
+        cur,
+        """
+        SELECT COUNT(*)
+        FROM estudo_novo AS e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM estudo_grupo_novo AS g WHERE g.nct_id = e.nct_id
+        )
+        """,
+    )
+    if without_group:
+        mismatches.append(f"{without_group} estudos sem um dos quatro grupos")
+    for child in ("estudo_grupo", "referencia"):
+        orphans = scalar(
+            cur,
+            f"""
+            SELECT COUNT(*)
+            FROM {child}_novo AS c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM estudo_novo AS e WHERE e.nct_id = c.nct_id
+            )
+            """,
+        )
+        if orphans:
+            mismatches.append(f"{orphans} linhas de {child} sem estudo")
+    return mismatches
+
+
+def existing_tables(cur: pymysql.cursors.Cursor, database: str) -> set[str]:
+    cur.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = %s",
+        (database,),
+    )
+    return {row[0] for row in cur.fetchall()}
+
+
+def drop_tables(cur: pymysql.cursors.Cursor, names: list[str]) -> None:
+    if not names:
+        return
+    cur.execute("SET FOREIGN_KEY_CHECKS = 0")
+    try:
+        for name in names:
+            cur.execute(f"DROP TABLE IF EXISTS {name}")
+    finally:
+        cur.execute("SET FOREIGN_KEY_CHECKS = 1")
+
+
+def swap_tables(cur: pymysql.cursors.Cursor, database: str) -> None:
+    drop_tables(cur, [f"{name}_antigo" for name in TABLES])
+    current = existing_tables(cur, database)
+    renames = [f"{name} TO {name}_antigo" for name in TABLES if name in current]
+    renames += [f"{name}_novo TO {name}" for name in TABLES]
+    cur.execute("RENAME TABLE " + ", ".join(renames))
+    drop_tables(cur, [f"{name}_antigo" for name in TABLES])
+
+
+def grant_app_user(cur: pymysql.cursors.Cursor, database: str) -> None:
+    user = os.environ.get("MYSQL_APP_USER")
+    if not user:
+        print(
+            "MYSQL_APP_USER não definido. Se a aplicação usa uma conta só com "
+            "EXECUTE, refaça o GRANT: o DROP PROCEDURE remove essa permissão.",
+            flush=True,
+        )
+        return
+    host = os.environ.get("MYSQL_APP_HOST", "%")
+    cur.execute(
+        f"GRANT EXECUTE ON PROCEDURE `{database}`.`buscar_estudos_para_aula` TO %s@%s",
+        (user, host),
+    )
+    print(f"EXECUTE concedido a {user}@{host}", flush=True)
+
+
+def smoke_test(cur: pymysql.cursors.Cursor) -> None:
     cur.execute(
         "CALL buscar_estudos_para_aula(%s, %s, %s, %s)",
         EXAMPLE_CALL,
@@ -344,11 +415,11 @@ def validate(
     )
     for row in rows:
         card = dict(zip(columns, row))
-        resumo = card.get("resumo") or ""
-        resumo = " ".join(str(resumo).split())
+        resumo = " ".join(str(card.get("resumo") or "").split())
         if len(resumo) > 180:
             resumo = resumo[:180] + "..."
-        print(f"{card.get('titulo')} | {card.get('link')} | {resumo}")
+        titulo = card.get("titulo_artigo") or card.get("titulo_estudo")
+        print(f"{titulo} | {card.get('tipo_referencia')} | {card.get('link')} | {resumo}")
 
 
 def main() -> None:
@@ -357,6 +428,7 @@ def main() -> None:
     if not SCHEMA_PATH.is_file():
         raise FileNotFoundError(SCHEMA_PATH)
     settings = require_env()
+    table_ddl, other_statements = split_schema(SCHEMA_PATH.read_text(encoding="utf-8"))
     print("lendo gold...", flush=True)
     duck = duckdb.connect(str(DB_PATH), read_only=True)
     try:
@@ -388,78 +460,35 @@ def main() -> None:
         raise
     try:
         with mysql.cursor() as cur:
-            print("aplicando schema...", flush=True)
-            apply_schema(cur)
-            print("gravando estudo...", flush=True)
-            insert_rows(
-                cur,
-                """
-                INSERT INTO estudo (
-                    nct_id, brief_title, official_title, brief_summary, study_type,
-                    phase, overall_status, start_date, completion_date,
-                    primary_completion_date, enrollment, minimum_age_years,
-                    maximum_age_years, gender, were_results_reported, url,
-                    gold_at, texto_busca
-                ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                )
-                """,
-                tables["estudo"],
-                500,
-            )
-            print("gravando grupos, condições, intervenções e MeSH...", flush=True)
-            insert_rows(
-                cur,
-                "INSERT INTO estudo_grupo (nct_id, grupo) VALUES (%s, %s)",
-                tables["grupo"],
-                1000,
-            )
-            insert_rows(
-                cur,
-                """
-                INSERT INTO estudo_condicao (nct_id, nome, nome_normalizado)
-                VALUES (%s, %s, %s)
-                """,
-                tables["condicao"],
-                1000,
-            )
-            insert_rows(
-                cur,
-                """
-                INSERT INTO estudo_intervencao (nct_id, tipo, nome, descricao)
-                VALUES (%s, %s, %s, %s)
-                """,
-                tables["intervencao"],
-                500,
-            )
-            insert_rows(
-                cur,
-                """
-                INSERT INTO estudo_mesh (nct_id, termo, tipo, termo_normalizado)
-                VALUES (%s, %s, %s, %s)
-                """,
-                tables["mesh"],
-                1000,
-            )
-            print("gravando referencias...", flush=True)
-            insert_rows(
-                cur,
-                """
-                INSERT INTO referencia (
-                    nct_id, pmid, reference_type, citation, titulo, periodico,
-                    ano, resumo, busca_status
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                tables["referencia"],
-                200,
-            )
+            print("criando tabelas _novo...", flush=True)
+            drop_tables(cur, [f"{name}_novo" for name in TABLES])
+            for name in TABLES:
+                cur.execute(staging_ddl(name, table_ddl[name]))
+            for name in TABLES:
+                print(f"gravando {name}_novo...", flush=True)
+                insert_rows(cur, name, tables[name])
             mysql.commit()
             print("conferindo carga...", flush=True)
-            expected_groups = {grupo: 0 for grupo in GROUPS}
-            for _nct_id, grupo in tables["grupo"]:
-                expected_groups[grupo] = expected_groups.get(grupo, 0) + 1
-            validate(cur, len(tables["estudo"]), expected_groups)
+            mismatches = validate_staging(cur, tables)
+            if mismatches:
+                drop_tables(cur, [f"{name}_novo" for name in TABLES])
+                print(
+                    "Falha na carga, tabelas em uso mantidas: " + "; ".join(mismatches),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print("trocando tabelas...", flush=True)
+            swap_tables(cur, settings["database"])
+            print("aplicando procedure e limpeza do schema...", flush=True)
+            cur.execute("SET FOREIGN_KEY_CHECKS = 0")
+            try:
+                for statement in other_statements:
+                    cur.execute(statement)
+            finally:
+                cur.execute("SET FOREIGN_KEY_CHECKS = 1")
+            grant_app_user(cur, settings["database"])
             mysql.commit()
+            smoke_test(cur)
     finally:
         mysql.close()
     print(f"banco mysql: {settings['database']} em {settings['host']}")
