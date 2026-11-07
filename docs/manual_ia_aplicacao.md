@@ -4,7 +4,7 @@ A aplicação de agendamento não lê o DuckDB e não deixa o modelo escrever SQ
 
 ## O que o ETL já entrega
 
-A carga fica no DuckDB `data/clinical_trials.duckdb` e a cópia de consulta fica no MySQL `estudos_aula`.
+A carga fica no DuckDB `data/clinical_trials.duckdb` e a cópia de consulta fica no banco oficial `onepilates`, em tabelas com prefixo `etl_`, ao lado das tabelas do agendamento.
 
 | Etapa | Script | Resultado |
 |---|---|---|
@@ -12,15 +12,15 @@ A carga fica no DuckDB `data/clinical_trials.duckdb` e a cópia de consulta fica
 | Silver | `pipeline/build_silver.py` | `silver.estudos`, todos os ensaios do snapshot, 42 colunas tipadas. Não apaga linhas. |
 | Gold | `pipeline/build_gold.py` | `gold.estudos`, ensaios concluídos de pilates, fisioterapia, mobilidade ou força, e `gold.referencias`, só artigos com PMID. Guarda e devolve o cache PubMed em `data/pubmed_cache.parquet`. |
 | PubMed | `pipeline/fetch_pubmed.py` | Busca só os PMIDs `pendente` ou `erro` e preenche título, periódico, ano, resumo, tipos de publicação e DOI. |
-| MySQL | `pipeline/load_mysql.py` | Copia a gold para `estudo`, `estudo_grupo` e `referencia`, troca as tabelas de uma vez e recria a procedure. |
+| MySQL | `pipeline/load_mysql.py` | Copia a gold para `etl_estudo`, `etl_estudo_grupo` e `etl_referencia`, troca as tabelas de uma vez, recria a procedure e registra a carga em `etl_carga`. |
 
 `py pipeline/run.py` faz tudo. Depois de mudar o código da silver ou da gold, use `py pipeline/run.py --rebuild` para refazer as duas sem baixar o snapshot de novo.
 
-Variáveis obrigatórias da carga: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`. O schema está em `sql/schema_mysql.sql`.
+As credenciais ficam no `.env` da raiz, copiado de `.env.example`: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` e `MYSQL_DATABASE`, mais `SSH_*` quando a conexão passa por túnel SSH até a VPS. `run.py` testa a conexão e as permissões antes do download. O schema está em `sql/schema_mysql.sql`.
 
-A carga grava em `estudo_novo`, `estudo_grupo_novo` e `referencia_novo`, confere contagens, grupos e ligação por `nct_id`, e só então troca com `RENAME TABLE`. Se a conferência falhar, as tabelas em uso ficam como estavam. A aplicação não fica sem dados durante a carga.
+A carga grava em `etl_estudo_novo`, `etl_estudo_grupo_novo` e `etl_referencia_novo` sem índices secundários, cria os índices depois, confere contagens, grupos e ligação por `nct_id`, e só então troca com `RENAME TABLE`. Se a conferência falhar, as tabelas em uso ficam como estavam. A aplicação não fica sem dados durante a carga. A carga só cria, troca e apaga tabelas `etl_`. Quando a gold é igual à da última carga registrada em `etl_carga`, a carga é pulada; `--forcar-carga` recarrega.
 
-A carga recria a procedure, e o MySQL apaga o `GRANT EXECUTE` junto com ela. Defina `MYSQL_APP_USER` (e `MYSQL_APP_HOST`, padrão `%`) para a carga conceder de novo `EXECUTE` à conta da aplicação.
+A carga recria a procedure, e o MySQL apaga o `GRANT EXECUTE` junto com ela. Defina `MYSQL_APP_USER` (e `MYSQL_APP_HOST`, padrão `%`) para a carga conceder de novo `EXECUTE` à conta da aplicação. Isso pede `GRANT OPTION` na conta de carga; sem ela, a carga avisa e mostra o comando. `GRANT EXECUTE ON onepilates.*` à conta da aplicação não se perde na recriação.
 
 O dicionário das colunas está em `docs/gold_estudos.md`. A diferença entre silver e gold está em `docs/comparacao_silver_gold.md`.
 

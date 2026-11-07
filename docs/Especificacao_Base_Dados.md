@@ -1,7 +1,7 @@
 # OnePilates – Especificação de Base de Dados
 
 **Grupo 8 - InfiniteLoop**  
-**Versão 1.8 – 07/11/2026**
+**Versão 1.9 – 07/11/2026**
 
 ## Especificação de Base de Dados
 
@@ -13,9 +13,9 @@
 | **Integrantes** | Andrei Scafi de Vasconcelos, Guilherme Queiroz de Lima, Gustavo Castro Andrade, Harison Rios de Miranda, Isabella de Sousa Viana, Pedro da Costa Ferreira Gandin |
 | **Projeto** | OnePilates |
 | **Base especificada** | AACT / ClinicalTrials.gov, camada gold de pilates, fisioterapia, mobilidade e força, com artigos PubMed |
-| **Versão do documento** | 1.8 |
+| **Versão do documento** | 1.9 |
 | **Data** | 07/11/2026 |
-| **Onde está gravada** | DuckDB `data/clinical_trials.duckdb` (schemas `raw`, `silver`, `gold`) e cópia MySQL `estudos_aula` |
+| **Onde está gravada** | DuckDB `data/clinical_trials.duckdb` (schemas `raw`, `silver`, `gold`) e cópia MySQL no banco oficial `onepilates`, tabelas `etl_*` |
 
 A versão 1.5 descrevia outro ouro: CSV `trials_pilates`, n = 652, promovido por `primary_outcomes`. Essa tabela não é a base atual. O dicionário vigente é `gold.estudos` e `gold.referencias`, detalhado também em [gold_estudos.md](gold_estudos.md) e [comparacao_silver_gold.md](comparacao_silver_gold.md).
 
@@ -91,10 +91,11 @@ Uma linha de `gold.estudos` é um ensaio (`nct_id`). Listas repetidas ficam na m
 | `silver.qualidade` | DuckDB | Um alerta de uma regra, um ensaio pode ter vários | `nct_id` + regra |
 | `gold.estudos` | DuckDB | Um ensaio concluído dos quatro grupos. 18 colunas | `nct_id` |
 | `gold.referencias` | DuckDB | Um artigo PubMed de um ensaio da gold | `nct_id` + `pmid` |
-| `estudo`, `estudo_grupo` | MySQL | O mesmo grão da gold, grupos em tabela filha | `nct_id` |
-| `referencia` | MySQL | O mesmo artigo | `nct_id` + `pmid` |
+| `etl_estudo`, `etl_estudo_grupo` | MySQL | O mesmo grão da gold, grupos em tabela filha | `nct_id` |
+| `etl_referencia` | MySQL | O mesmo artigo | `nct_id` + `pmid` |
+| `etl_carga` | MySQL | Uma carga: snapshot, contagens, impressão digital da gold e duração | `id` |
 
-No MySQL a lista `grupos` vira `estudo_grupo`. Condições, MeSH, intervenções e título dos artigos viram o texto do índice `texto_busca`. País e patrocinador não vão para o MySQL.
+No MySQL a lista `grupos` vira `etl_estudo_grupo`. Condições, MeSH, intervenções e título dos artigos viram o texto do índice `texto_busca`. País e patrocinador não vão para o MySQL.
 
 ### 2.1 Oito papéis da Aula 4 (âncora)
 
@@ -229,10 +230,10 @@ Um artigo por linha, chave (`nct_id`, `pmid`).
 |---|---|
 | **Origem** | Arquivos em `base_dados/` extraídos do snapshot AACT |
 | **Destino analítico** | `data/clinical_trials.duckdb` |
-| **Destino da aplicação** | MySQL `estudos_aula`, procedure `buscar_estudos_para_aula` |
+| **Destino da aplicação** | MySQL `onepilates` (VPS Hostinger), tabelas `etl_*` e procedure `buscar_estudos_para_aula` |
 | **Tipo de carga** | Cheia, por script local |
-| **Idempotência** | `build_gold.py` recria `gold.estudos` e `gold.referencias` e devolve os artigos PubMed do cache. `load_mysql.py` grava tabelas `_novo`, confere e troca com `RENAME TABLE` |
-| **Orquestrador** | `py pipeline/run.py` baixa o snapshot mais recente, refaz raw, silver e gold quando ele muda e carrega o MySQL se as variáveis `MYSQL_*` estiverem definidas. `--rebuild` refaz silver e gold sem novo download |
+| **Idempotência** | `build_gold.py` recria `gold.estudos` e `gold.referencias` e devolve os artigos PubMed do cache. `load_mysql.py` grava tabelas `etl_*_novo`, cria os índices, confere e troca com `RENAME TABLE`. Pula a carga quando a impressão digital da gold é a mesma da última linha de `etl_carga` |
+| **Orquestrador** | `py pipeline/run.py` baixa o snapshot mais recente, refaz raw, silver e gold quando ele muda e carrega o MySQL com as credenciais do `.env`, direto ou por túnel SSH. Testa conexão e permissões antes do download. `--rebuild` refaz silver e gold sem novo download, `--sem-banco` só monta a gold e `--forcar-carga` recarrega mesmo sem mudança |
 | **Rejeição** | A silver não descarta ensaio. O alerta vai para `silver.qualidade`. A gold exclui pelo filtro de status, tipo de intervenção e grupo, sem tabela de rejeição |
 
 ### 3.1 Regras de validação
@@ -255,7 +256,7 @@ Um artigo por linha, chave (`nct_id`, `pmid`).
 | Índice de busca em inglês | Prompt em português não acha "pescoço" nem "idosa" | Traduzir o tema para poucos termos clínicos em inglês antes da procedure. Manual em [manual_ia_aplicacao.md](manual_ia_aplicacao.md) |
 | Artigo `BACKGROUND` não descreve o ensaio | O professor pode ler contexto como resultado | A procedure marca `tipo_referencia` como artigo de contexto, e a resposta mostra esse tipo |
 | Termos do filtro ainda pegam texto genérico | "mobility" ou "strength" podem aparecer em intervenção que não é exercício | Conferir a amostra de removidos e incluídos no notebook a cada mudança de termo |
-| GRANT da procedure | O MySQL apaga o `EXECUTE` quando a procedure é recriada | `MYSQL_APP_USER` faz a carga conceder de novo |
+| GRANT da procedure | O MySQL apaga o `EXECUTE` quando a procedure é recriada | `MYSQL_APP_USER` faz a carga conceder de novo, se a conta de carga tiver `GRANT OPTION`. Ou `GRANT EXECUTE ON onepilates.*` uma vez |
 | Sem DeCS e sem PEDro | Condição em português e escore metodológico não estão na gold | Fora desta versão |
 | Snapshot AACT envelhece | Ensaios novos não aparecem até uma carga cheia | `py pipeline/run.py` baixa o zip mais recente e refaz a carga |
 | Mudança de schema AACT | Quebra a ingestão | Conferir o cabeçalho dos `.txt` antes de rerodar `ingest_raw.py` |
@@ -266,6 +267,7 @@ Um artigo por linha, chave (`nct_id`, `pmid`).
 
 | Versão | Data | Autor | O que mudou |
 |---|---|---|---|
+| 1.9 | 07/11/2026 | Grupo 8 – InfiniteLoop | Carga pelo `.env` no banco oficial `onepilates`, direta ou por túnel SSH. Tabelas com prefixo `etl_` e controle em `etl_carga`. Teste de acesso antes do download, índices criados depois dos dados, carga pulada quando a gold não muda. Sem a função `sem_acento`, a conta de carga não precisa de SUPER |
 | 1.8 | 07/11/2026 | Grupo 8 – InfiniteLoop | Silver enxuta (42 colunas) e gold enxuta (18 colunas, com `randomizado`, `enrollment_type`, `qtd_artigos_pubmed`). Filtro só em intervenções não farmacológicas, com exclusões. `gold.referencias` só com PMID, sem repetição, com prioridade, tipos de publicação, DOI e link. Procedure devolve título e link do mesmo artigo. Carga MySQL com troca de tabelas e GRANT da conta da aplicação. `run.py --rebuild` |
 | 1.7 | 15/10/2026 | Grupo 8 – InfiniteLoop | Contagens do snapshot `20261015`: 606.957 ensaios na raw e na silver, 12.405 na gold, 34.257 referências. A carga MySQL confere a gold desta execução |
 | 1.6 | 15/10/2026 | Grupo 8 – InfiniteLoop | Especificação alinhada à gold implementada: 12.158 estudos concluídos de pilates, fisioterapia, mobilidade e força; `gold.referencias` com resumo PubMed; cópia MySQL e procedure da IA. Substitui o ouro `trials_pilates` n = 652 |

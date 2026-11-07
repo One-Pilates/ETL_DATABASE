@@ -14,6 +14,10 @@ from urllib.request import Request, urlopen
 
 import duckdb
 
+from settings import load_env
+
+load_env()
+
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "clinical_trials.duckdb"
 EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"

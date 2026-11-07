@@ -1,11 +1,15 @@
-"""Copia gold.estudos e gold.referencias para o MySQL da IA do professor."""
+"""Copia gold.estudos e gold.referencias para as tabelas etl_ do banco oficial."""
 
 from __future__ import annotations
 
-import os
+import argparse
+import hashlib
 import re
 import sys
+import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,16 +17,28 @@ from typing import Any
 import duckdb
 import pymysql
 
+from settings import (
+    ConfigError,
+    MySQLConfig,
+    describe_error,
+    env,
+    load_env,
+    mysql_config,
+    mysql_connection,
+    tls_in_use,
+)
+
+load_env()
+
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "clinical_trials.duckdb"
+SNAPSHOT_PATH = ROOT / "data" / "snapshot.txt"
 SCHEMA_PATH = ROOT / "sql" / "schema_mysql.sql"
-ENV_VARS = (
-    "MYSQL_HOST",
-    "MYSQL_PORT",
-    "MYSQL_USER",
-    "MYSQL_PASSWORD",
-    "MYSQL_DATABASE",
-)
+PREFIX = "etl_"
+CONTROL_TABLE = "etl_carga"
+PROCEDURE = "buscar_estudos_para_aula"
+TEST_TABLE = "etl_teste"
+TEST_PROCEDURE = "etl_teste_procedure"
 GROUPS = ("pilates", "fisioterapia", "mobilidade", "forca")
 EXAMPLE_CALL = (
     "low back pain",
@@ -31,10 +47,11 @@ EXAMPLE_CALL = (
     5,
 )
 TEXT_LIMIT = 65000
+MAX_STATEMENT_BYTES = 8 * 1024 * 1024
 
 # (coluna, tamanho máximo do texto no MySQL ou None)
 TABLES: dict[str, tuple[tuple[str, int | None], ...]] = {
-    "estudo": (
+    "etl_estudo": (
         ("nct_id", 20),
         ("brief_title", None),
         ("brief_summary", None),
@@ -51,11 +68,11 @@ TABLES: dict[str, tuple[tuple[str, int | None], ...]] = {
         ("texto_busca", TEXT_LIMIT),
         ("gold_at", None),
     ),
-    "estudo_grupo": (
+    "etl_estudo_grupo": (
         ("nct_id", 20),
         ("grupo", 32),
     ),
-    "referencia": (
+    "etl_referencia": (
         ("nct_id", 20),
         ("pmid", 16),
         ("reference_type", 32),
@@ -70,28 +87,25 @@ TABLES: dict[str, tuple[tuple[str, int | None], ...]] = {
         ("busca_status", 16),
     ),
 }
-BATCH = {"estudo": 500, "estudo_grupo": 1000, "referencia": 200}
+
+OUTSIDE_PREFIX = [
+    name for name in (*TABLES, CONTROL_TABLE, TEST_TABLE) if not name.startswith(PREFIX)
+]
+if OUTSIDE_PREFIX:
+    raise SystemExit(f"Tabelas sem o prefixo {PREFIX}: {', '.join(OUTSIDE_PREFIX)}")
+
+INDEX_LINE = re.compile(
+    r"^\s*((?:FULLTEXT\s+|UNIQUE\s+)?KEY\s+\w+\s*\(.+\))\s*,?\s*$",
+    re.IGNORECASE,
+)
 
 
-def require_env() -> dict[str, str]:
-    missing = [name for name in ENV_VARS if not os.environ.get(name)]
-    if missing:
-        print(
-            f"Falta variável de ambiente: {', '.join(missing)}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    port = os.environ["MYSQL_PORT"]
-    if not port.isdigit():
-        print("MYSQL_PORT precisa ser um número.", file=sys.stderr)
-        sys.exit(1)
-    return {
-        "host": os.environ["MYSQL_HOST"],
-        "port": port,
-        "user": os.environ["MYSQL_USER"],
-        "password": os.environ["MYSQL_PASSWORD"],
-        "database": os.environ["MYSQL_DATABASE"],
-    }
+@contextmanager
+def stage(label: str) -> Iterator[None]:
+    print(f"{label}...", flush=True)
+    start = time.perf_counter()
+    yield
+    print(f"  {label}: {time.perf_counter() - start:.1f}s", flush=True)
 
 
 def without_comments(statement: str) -> str:
@@ -131,33 +145,47 @@ def sql_statements(script: str) -> list[str]:
     return statements
 
 
-def split_schema(script: str) -> tuple[dict[str, str], list[str]]:
+def split_schema(script: str) -> tuple[dict[str, str], str, list[str]]:
     tables: dict[str, str] = {}
+    control = ""
     others: list[str] = []
     pattern = re.compile(r"^CREATE TABLE IF NOT EXISTS (\w+)\s*\(", re.IGNORECASE)
     for statement in sql_statements(script):
         match = pattern.match(statement)
-        if match:
-            tables[match.group(1)] = statement
-        else:
+        if not match:
             others.append(statement)
+        elif match.group(1) == CONTROL_TABLE:
+            control = statement
+        else:
+            tables[match.group(1)] = statement
     unknown = set(tables) ^ set(TABLES)
-    if unknown:
+    if unknown or not control:
         raise SystemExit(
             "schema_mysql.sql e load_mysql.py divergem nas tabelas: "
-            + ", ".join(sorted(unknown))
+            + ", ".join(sorted(unknown) or [CONTROL_TABLE])
         )
-    return tables, others
+    return tables, control, others
 
 
-def staging_ddl(name: str, statement: str) -> str:
-    return re.sub(
+def staging_ddl(name: str, statement: str) -> tuple[str, list[str]]:
+    create = re.sub(
         rf"^CREATE TABLE IF NOT EXISTS {name}\s*\(",
         f"CREATE TABLE {name}_novo (",
         statement,
         count=1,
         flags=re.IGNORECASE,
     )
+    kept: list[str] = []
+    indexes: list[str] = []
+    for line in create.splitlines():
+        match = INDEX_LINE.match(line)
+        if match:
+            indexes.append(match.group(1).strip())
+        else:
+            kept.append(line)
+    closing = max(i for i, line in enumerate(kept) if line.lstrip().startswith(")"))
+    kept[closing - 1] = kept[closing - 1].rstrip().rstrip(",")
+    return "\n".join(kept), indexes
 
 
 def fold(value: str | None) -> str:
@@ -253,7 +281,7 @@ def load_gold(duck: duckdb.DuckDBPyConnection) -> dict[str, list[tuple]]:
             link_pubmed,
             busca_status
         FROM gold.referencias
-        ORDER BY nct_id, prioridade, pmid
+        ORDER BY nct_id, pmid
         """,
     )
     article_titles: dict[str, list[str]] = {}
@@ -272,13 +300,22 @@ def load_gold(duck: duckdb.DuckDBPyConnection) -> dict[str, list[tuple]]:
                 *article_titles.get(estudo["nct_id"], []),
             ]
         )
-        for grupo in dict.fromkeys(estudo["grupos"] or []):
+        for grupo in sorted(set(estudo["grupos"] or [])):
             grupos.append({"nct_id": estudo["nct_id"], "grupo": grupo})
     return {
-        "estudo": as_rows("estudo", estudos),
-        "estudo_grupo": as_rows("estudo_grupo", grupos),
-        "referencia": as_rows("referencia", referencias),
+        "etl_estudo": as_rows("etl_estudo", estudos),
+        "etl_estudo_grupo": as_rows("etl_estudo_grupo", grupos),
+        "etl_referencia": as_rows("etl_referencia", referencias),
     }
+
+
+def fingerprint(tables: dict[str, list[tuple]], schema: str) -> str:
+    digest = hashlib.sha256(schema.encode("utf-8"))
+    for name in TABLES:
+        digest.update(name.encode("utf-8"))
+        for row in tables[name]:
+            digest.update(repr(row).encode("utf-8"))
+    return digest.hexdigest()
 
 
 def insert_sql(table: str) -> str:
@@ -287,16 +324,25 @@ def insert_sql(table: str) -> str:
     return f"INSERT INTO {table}_novo ({', '.join(columns)}) VALUES ({marks})"
 
 
-def insert_rows(cur: pymysql.cursors.Cursor, table: str, rows: list[tuple]) -> None:
-    sql = insert_sql(table)
-    size = BATCH[table]
-    for start in range(0, len(rows), size):
-        cur.executemany(sql, rows[start : start + size])
+def statement_limit(cur: pymysql.cursors.Cursor) -> int:
+    packet = scalar(cur, "SELECT @@max_allowed_packet")
+    return max(1024 * 1024, min(packet // 2, MAX_STATEMENT_BYTES))
 
 
-def scalar(cur: pymysql.cursors.Cursor, sql: str) -> int:
-    cur.execute(sql)
-    return cur.fetchone()[0]
+def insert_rows(
+    cur: pymysql.cursors.Cursor,
+    table: str,
+    rows: list[tuple],
+    limit: int,
+) -> None:
+    cur.max_stmt_length = limit
+    cur.executemany(insert_sql(table), rows)
+
+
+def scalar(cur: pymysql.cursors.Cursor, sql: str, args: Any = None) -> Any:
+    cur.execute(sql, args)
+    row = cur.fetchone()
+    return row[0] if row else None
 
 
 def validate_staging(
@@ -304,8 +350,8 @@ def validate_staging(
     tables: dict[str, list[tuple]],
 ) -> list[str]:
     expected_groups = {grupo: 0 for grupo in GROUPS}
-    group_index = [name for name, _size in TABLES["estudo_grupo"]].index("grupo")
-    for row in tables["estudo_grupo"]:
+    group_index = [name for name, _size in TABLES["etl_estudo_grupo"]].index("grupo")
+    for row in tables["etl_estudo_grupo"]:
         expected_groups[row[group_index]] = expected_groups.get(row[group_index], 0) + 1
     mismatches: list[str] = []
     for table, rows in tables.items():
@@ -313,7 +359,7 @@ def validate_staging(
         print(f"{table}: {total}")
         if total != len(rows):
             mismatches.append(f"{table} {total} em vez de {len(rows)}")
-    cur.execute("SELECT grupo, COUNT(*) FROM estudo_grupo_novo GROUP BY grupo")
+    cur.execute("SELECT grupo, COUNT(*) FROM etl_estudo_grupo_novo GROUP BY grupo")
     found = dict(cur.fetchall())
     for grupo in sorted(set(found) | set(expected_groups)):
         actual = found.get(grupo, 0)
@@ -327,22 +373,22 @@ def validate_staging(
         cur,
         """
         SELECT COUNT(*)
-        FROM estudo_novo AS e
+        FROM etl_estudo_novo AS e
         WHERE NOT EXISTS (
-            SELECT 1 FROM estudo_grupo_novo AS g WHERE g.nct_id = e.nct_id
+            SELECT 1 FROM etl_estudo_grupo_novo AS g WHERE g.nct_id = e.nct_id
         )
         """,
     )
     if without_group:
         mismatches.append(f"{without_group} estudos sem um dos quatro grupos")
-    for child in ("estudo_grupo", "referencia"):
+    for child in ("etl_estudo_grupo", "etl_referencia"):
         orphans = scalar(
             cur,
             f"""
             SELECT COUNT(*)
             FROM {child}_novo AS c
             WHERE NOT EXISTS (
-                SELECT 1 FROM estudo_novo AS e WHERE e.nct_id = c.nct_id
+                SELECT 1 FROM etl_estudo_novo AS e WHERE e.nct_id = c.nct_id
             )
             """,
         )
@@ -360,14 +406,10 @@ def existing_tables(cur: pymysql.cursors.Cursor, database: str) -> set[str]:
 
 
 def drop_tables(cur: pymysql.cursors.Cursor, names: list[str]) -> None:
-    if not names:
-        return
-    cur.execute("SET FOREIGN_KEY_CHECKS = 0")
-    try:
-        for name in names:
-            cur.execute(f"DROP TABLE IF EXISTS {name}")
-    finally:
-        cur.execute("SET FOREIGN_KEY_CHECKS = 1")
+    for name in names:
+        if not name.startswith(PREFIX):
+            raise SystemExit(f"Recusei apagar {name}: não começa com {PREFIX}")
+        cur.execute(f"DROP TABLE IF EXISTS {name}")
 
 
 def swap_tables(cur: pymysql.cursors.Cursor, database: str) -> None:
@@ -379,28 +421,94 @@ def swap_tables(cur: pymysql.cursors.Cursor, database: str) -> None:
     drop_tables(cur, [f"{name}_antigo" for name in TABLES])
 
 
+def procedure_exists(cur: pymysql.cursors.Cursor, database: str) -> bool:
+    return bool(
+        scalar(
+            cur,
+            """
+            SELECT COUNT(*) FROM information_schema.routines
+            WHERE routine_schema = %s AND routine_name = %s
+            """,
+            (database, PROCEDURE),
+        )
+    )
+
+
+def last_load(
+    cur: pymysql.cursors.Cursor,
+    database: str,
+) -> tuple[str, datetime] | None:
+    if set(TABLES) - existing_tables(cur, database) or not procedure_exists(cur, database):
+        return None
+    cur.execute(
+        f"SELECT impressao_digital, carregado_em FROM {CONTROL_TABLE} ORDER BY id DESC LIMIT 1"
+    )
+    row = cur.fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def record_load(
+    cur: pymysql.cursors.Cursor,
+    tables: dict[str, list[tuple]],
+    digest: str,
+    seconds: float,
+) -> None:
+    gold_at_index = [name for name, _size in TABLES["etl_estudo"]].index("gold_at")
+    gold_at = max((row[gold_at_index] for row in tables["etl_estudo"]), default=None)
+    snapshot = SNAPSHOT_PATH.read_text(encoding="utf-8").strip() if SNAPSHOT_PATH.is_file() else None
+    cur.execute(
+        f"""
+        INSERT INTO {CONTROL_TABLE}
+            (snapshot, gold_at, impressao_digital, estudos, grupos, referencias, segundos)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            snapshot,
+            gold_at,
+            digest,
+            len(tables["etl_estudo"]),
+            len(tables["etl_estudo_grupo"]),
+            len(tables["etl_referencia"]),
+            round(seconds, 1),
+        ),
+    )
+
+
+def grant_command(database: str, user: str, host: str) -> str:
+    return f"GRANT EXECUTE ON PROCEDURE `{database}`.`{PROCEDURE}` TO '{user}'@'{host}';"
+
+
 def grant_app_user(cur: pymysql.cursors.Cursor, database: str) -> None:
-    user = os.environ.get("MYSQL_APP_USER")
+    user = env("MYSQL_APP_USER")
     if not user:
         print(
-            "MYSQL_APP_USER não definido. Se a aplicação usa uma conta só com "
-            "EXECUTE, refaça o GRANT: o DROP PROCEDURE remove essa permissão.",
+            "MYSQL_APP_USER vazio: nenhum GRANT feito. Se a conta da aplicação tem só "
+            "EXECUTE na procedure, preencha MYSQL_APP_USER, porque recriar a procedure "
+            "remove essa permissão. Se ela tem permissão no banco inteiro, não precisa.",
             flush=True,
         )
         return
-    host = os.environ.get("MYSQL_APP_HOST", "%")
-    cur.execute(
-        f"GRANT EXECUTE ON PROCEDURE `{database}`.`buscar_estudos_para_aula` TO %s@%s",
-        (user, host),
-    )
+    host = env("MYSQL_APP_HOST", "%")
+    try:
+        cur.execute(
+            f"GRANT EXECUTE ON PROCEDURE `{database}`.`{PROCEDURE}` TO %s@%s",
+            (user, host),
+        )
+    except pymysql.err.MySQLError as exc:
+        print(
+            f"AVISO: a conta de carga não conseguiu dar EXECUTE a {user}@{host} ({exc.args[-1]}). "
+            "Peça ao administrador para dar GRANT OPTION à conta de carga ou para rodar, "
+            f"depois de cada carga:\n  {grant_command(database, user, host)}\n"
+            f"Outra saída é dar EXECUTE no banco inteiro, que não se perde na carga:\n"
+            f"  GRANT EXECUTE ON `{database}`.* TO '{user}'@'{host}';",
+            flush=True,
+        )
+        return
     print(f"EXECUTE concedido a {user}@{host}", flush=True)
 
 
 def smoke_test(cur: pymysql.cursors.Cursor) -> None:
-    cur.execute(
-        "CALL buscar_estudos_para_aula(%s, %s, %s, %s)",
-        EXAMPLE_CALL,
-    )
+    cur.execute(f"CALL {PROCEDURE}(%s, %s, %s, %s)", EXAMPLE_CALL)
     rows = cur.fetchall()
     columns = [item[0] for item in (cur.description or [])]
     while cur.nextset():
@@ -409,7 +517,7 @@ def smoke_test(cur: pymysql.cursors.Cursor) -> None:
             rows = extra
             columns = [item[0] for item in cur.description or []]
     print(
-        "buscar_estudos_para_aula"
+        f"{PROCEDURE}"
         f"({EXAMPLE_CALL[0]!r}, {EXAMPLE_CALL[1]!r}, {EXAMPLE_CALL[2]}, {EXAMPLE_CALL[3]})"
         f": {len(rows)} fichas"
     )
@@ -422,76 +530,175 @@ def smoke_test(cur: pymysql.cursors.Cursor) -> None:
         print(f"{titulo} | {card.get('tipo_referencia')} | {card.get('link')} | {resumo}")
 
 
-def main() -> None:
+def check_access(conn: pymysql.connections.Connection, config: MySQLConfig) -> list[str]:
+    checks = (
+        (
+            "criar tabela",
+            f"CREATE TABLE {TEST_TABLE} (id INT NOT NULL PRIMARY KEY, texto TEXT) "
+            "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        ),
+        ("inserir linhas", f"INSERT INTO {TEST_TABLE} (id, texto) VALUES (1, 'teste')"),
+        ("ler linhas", f"SELECT COUNT(*) FROM {TEST_TABLE}"),
+        ("criar índice FULLTEXT", f"ALTER TABLE {TEST_TABLE} ADD FULLTEXT KEY ft_teste (texto)"),
+        ("renomear tabela", f"RENAME TABLE {TEST_TABLE} TO {TEST_TABLE}_b"),
+        ("apagar tabela", f"DROP TABLE {TEST_TABLE}_b"),
+        ("criar procedure", f"CREATE PROCEDURE {TEST_PROCEDURE}() READS SQL DATA SELECT 1"),
+        ("apagar procedure", f"DROP PROCEDURE {TEST_PROCEDURE}"),
+    )
+    cleanup = (
+        f"DROP TABLE IF EXISTS {TEST_TABLE}",
+        f"DROP TABLE IF EXISTS {TEST_TABLE}_b",
+        f"DROP PROCEDURE IF EXISTS {TEST_PROCEDURE}",
+    )
+    problems: list[str] = []
+    with conn.cursor() as cur:
+        for statement in cleanup:
+            try:
+                cur.execute(statement)
+            except pymysql.err.MySQLError:
+                pass
+        for label, statement in checks:
+            try:
+                cur.execute(statement)
+                cur.fetchall()
+            except pymysql.err.MySQLError as exc:
+                problems.append(f"{label}: {exc.args[-1]}")
+                break
+        conn.commit()
+        for statement in cleanup:
+            try:
+                cur.execute(statement)
+            except pymysql.err.MySQLError:
+                pass
+        if env("MYSQL_APP_USER"):
+            cur.execute("SHOW GRANTS FOR CURRENT_USER()")
+            grants = " ".join(row[0] for row in cur.fetchall()).upper()
+            if "GRANT OPTION" not in grants:
+                print(
+                    f"AVISO: {config.user} não tem GRANT OPTION. A carga vai rodar, mas não "
+                    f"vai conseguir devolver o EXECUTE a {env('MYSQL_APP_USER')}.",
+                    flush=True,
+                )
+    return problems
+
+
+def run_check(config: MySQLConfig) -> None:
+    with mysql_connection(config) as conn:
+        cipher = tls_in_use(conn)
+        print(
+            f"conectado a {config.target}" + (f" com TLS ({cipher})" if cipher else " sem TLS"),
+            flush=True,
+        )
+        problems = check_access(conn, config)
+    if problems:
+        raise ConfigError(
+            f"A conta {config.user} conectou, mas não tem permissão para {problems[0]}. "
+            "Rode o GRANT da conta de carga descrito no README."
+        )
+    print("conta de carga com as permissões necessárias", flush=True)
+
+
+def run_load(config: MySQLConfig, force: bool) -> None:
     if not DB_PATH.is_file():
         raise FileNotFoundError(DB_PATH)
-    if not SCHEMA_PATH.is_file():
-        raise FileNotFoundError(SCHEMA_PATH)
-    settings = require_env()
-    table_ddl, other_statements = split_schema(SCHEMA_PATH.read_text(encoding="utf-8"))
-    print("lendo gold...", flush=True)
-    duck = duckdb.connect(str(DB_PATH), read_only=True)
-    try:
-        tables = load_gold(duck)
-    finally:
-        duck.close()
+    started = time.perf_counter()
+    schema = SCHEMA_PATH.read_text(encoding="utf-8")
+    table_ddl, control_ddl, other_statements = split_schema(schema)
+    with stage("lendo gold"):
+        duck = duckdb.connect(str(DB_PATH), read_only=True)
+        try:
+            tables = load_gold(duck)
+        finally:
+            duck.close()
+        digest = fingerprint(tables, schema)
     print(
-        f"gold lida: {len(tables['estudo'])} estudos, "
-        f"{len(tables['referencia'])} referencias",
+        f"gold lida: {len(tables['etl_estudo'])} estudos, "
+        f"{len(tables['etl_referencia'])} referencias",
         flush=True,
     )
-    try:
-        mysql = pymysql.connect(
-            host=settings["host"],
-            port=int(settings["port"]),
-            user=settings["user"],
-            password=settings["password"],
-            database=settings["database"],
-            charset="utf8mb4",
-            autocommit=False,
-        )
-    except pymysql.err.OperationalError as exc:
-        if exc.args and exc.args[0] == 1049:
+    with mysql_connection(config) as conn, conn.cursor() as cur:
+        print(f"conectado a {config.target}", flush=True)
+        cur.execute(control_ddl)
+        conn.commit()
+        previous = last_load(cur, config.database)
+        if previous and previous[0] == digest and not force:
             print(
-                f"Crie o banco {settings['database']} no MySQL antes de rodar a carga.",
-                file=sys.stderr,
+                f"gold igual à carga de {previous[1]:%d/%m/%Y %H:%M}. Carga pulada. "
+                "Use --forcar-carga para recarregar mesmo assim.",
+                flush=True,
             )
+            return
+        limit = statement_limit(cur)
+        indexes: dict[str, list[str]] = {}
+        drop_tables(cur, [f"{name}_novo" for name in TABLES])
+        for name in TABLES:
+            create, indexes[name] = staging_ddl(name, table_ddl[name])
+            cur.execute(create)
+        for name in TABLES:
+            with stage(f"gravando {name}_novo ({len(tables[name])} linhas)"):
+                insert_rows(cur, name, tables[name], limit)
+        conn.commit()
+        for name in TABLES:
+            if indexes[name]:
+                with stage(f"índices de {name}_novo"):
+                    cur.execute(
+                        f"ALTER TABLE {name}_novo "
+                        + ", ".join(f"ADD {index}" for index in indexes[name])
+                    )
+        print("conferindo carga...", flush=True)
+        mismatches = validate_staging(cur, tables)
+        if mismatches:
+            drop_tables(cur, [f"{name}_novo" for name in TABLES])
+            raise SystemExit(
+                "Falha na carga, tabelas em uso mantidas: " + "; ".join(mismatches)
+            )
+        with stage("trocando tabelas"):
+            swap_tables(cur, config.database)
+        with stage("recriando a procedure"):
+            for statement in other_statements:
+                cur.execute(statement)
+        grant_app_user(cur, config.database)
+        record_load(cur, tables, digest, time.perf_counter() - started)
+        conn.commit()
+        smoke_test(cur)
+    print(f"carga concluída em {time.perf_counter() - started:.1f}s: {config.target}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--testar",
+        action="store_true",
+        help="só testa a conexão e as permissões da conta de carga",
+    )
+    parser.add_argument(
+        "--forcar-carga",
+        action="store_true",
+        help="recarrega mesmo se a gold for igual à da última carga",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    try:
+        config = mysql_config()
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+    try:
+        if args.testar:
+            run_check(config)
+        else:
+            run_load(config, args.forcar_carga)
+    except (ConfigError, pymysql.err.MySQLError, OSError) as exc:
+        print(describe_error(exc, config), file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        if type(exc).__module__.startswith("sshtunnel"):
+            print(describe_error(exc, config), file=sys.stderr)
             sys.exit(1)
         raise
-    try:
-        with mysql.cursor() as cur:
-            print("criando tabelas _novo...", flush=True)
-            drop_tables(cur, [f"{name}_novo" for name in TABLES])
-            for name in TABLES:
-                cur.execute(staging_ddl(name, table_ddl[name]))
-            for name in TABLES:
-                print(f"gravando {name}_novo...", flush=True)
-                insert_rows(cur, name, tables[name])
-            mysql.commit()
-            print("conferindo carga...", flush=True)
-            mismatches = validate_staging(cur, tables)
-            if mismatches:
-                drop_tables(cur, [f"{name}_novo" for name in TABLES])
-                print(
-                    "Falha na carga, tabelas em uso mantidas: " + "; ".join(mismatches),
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            print("trocando tabelas...", flush=True)
-            swap_tables(cur, settings["database"])
-            print("aplicando procedure e limpeza do schema...", flush=True)
-            cur.execute("SET FOREIGN_KEY_CHECKS = 0")
-            try:
-                for statement in other_statements:
-                    cur.execute(statement)
-            finally:
-                cur.execute("SET FOREIGN_KEY_CHECKS = 1")
-            grant_app_user(cur, settings["database"])
-            mysql.commit()
-            smoke_test(cur)
-    finally:
-        mysql.close()
-    print(f"banco mysql: {settings['database']} em {settings['host']}")
 
 
 if __name__ == "__main__":

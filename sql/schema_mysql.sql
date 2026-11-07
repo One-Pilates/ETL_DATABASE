@@ -4,15 +4,17 @@
 -- Cada linha devolve o título do ensaio, o título do artigo PubMed, o tipo do artigo,
 -- o ano, um resumo de até 800 caracteres e o link.
 --
--- load_mysql.py cria cada tabela abaixo com o sufixo _novo, carrega, confere e troca
--- com RENAME TABLE. Por isso as tabelas não têm FOREIGN KEY: a carga confere a ligação
--- por nct_id antes da troca.
+-- As tabelas ficam no banco da aplicação de agendamento, por isso todas começam com etl_.
+-- A carga só cria, troca e apaga tabelas etl_.
+--
+-- load_mysql.py cria etl_estudo, etl_estudo_grupo e etl_referencia com o sufixo _novo,
+-- sem os índices secundários, carrega, cria os índices, confere e troca com RENAME TABLE.
+-- Por isso as tabelas não têm FOREIGN KEY: a carga confere a ligação por nct_id antes da
+-- troca. etl_carga não é trocada: guarda o histórico das cargas.
+--
+-- Nada aqui pede SUPER: não há função armazenada, que falharia com log binário ligado.
 
-DROP TABLE IF EXISTS estudo_condicao;
-DROP TABLE IF EXISTS estudo_intervencao;
-DROP TABLE IF EXISTS estudo_mesh;
-
-CREATE TABLE IF NOT EXISTS estudo (
+CREATE TABLE IF NOT EXISTS etl_estudo (
     nct_id VARCHAR(20) NOT NULL,
     brief_title TEXT,
     brief_summary MEDIUMTEXT,
@@ -32,14 +34,14 @@ CREATE TABLE IF NOT EXISTS estudo (
     FULLTEXT KEY ft_estudo_texto (texto_busca)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS estudo_grupo (
+CREATE TABLE IF NOT EXISTS etl_estudo_grupo (
     nct_id VARCHAR(20) NOT NULL,
     grupo VARCHAR(32) NOT NULL,
     PRIMARY KEY (nct_id, grupo),
     KEY idx_estudo_grupo_grupo (grupo)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS referencia (
+CREATE TABLE IF NOT EXISTS etl_referencia (
     nct_id VARCHAR(20) NOT NULL,
     pmid VARCHAR(16) NOT NULL,
     reference_type VARCHAR(32),
@@ -56,44 +58,22 @@ CREATE TABLE IF NOT EXISTS referencia (
     KEY idx_referencia_escolha (nct_id, prioridade, busca_status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS etl_carga (
+    id INT NOT NULL AUTO_INCREMENT,
+    snapshot VARCHAR(255),
+    gold_at DATETIME,
+    impressao_digital CHAR(64) NOT NULL,
+    estudos INT NOT NULL,
+    grupos INT NOT NULL,
+    referencias INT NOT NULL,
+    segundos DECIMAL(10, 1),
+    carregado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 DROP PROCEDURE IF EXISTS buscar_estudos_para_aula;
-DROP FUNCTION IF EXISTS sem_acento;
 
 DELIMITER $$
-
-CREATE FUNCTION sem_acento(p_texto VARCHAR(200))
-RETURNS VARCHAR(200)
-NO SQL
-DETERMINISTIC
-BEGIN
-    DECLARE v VARCHAR(200);
-    SET v = LOWER(IFNULL(p_texto, ''));
-    SET v = REPLACE(v, 'á', 'a');
-    SET v = REPLACE(v, 'à', 'a');
-    SET v = REPLACE(v, 'â', 'a');
-    SET v = REPLACE(v, 'ã', 'a');
-    SET v = REPLACE(v, 'ä', 'a');
-    SET v = REPLACE(v, 'é', 'e');
-    SET v = REPLACE(v, 'è', 'e');
-    SET v = REPLACE(v, 'ê', 'e');
-    SET v = REPLACE(v, 'ë', 'e');
-    SET v = REPLACE(v, 'í', 'i');
-    SET v = REPLACE(v, 'ì', 'i');
-    SET v = REPLACE(v, 'î', 'i');
-    SET v = REPLACE(v, 'ï', 'i');
-    SET v = REPLACE(v, 'ó', 'o');
-    SET v = REPLACE(v, 'ò', 'o');
-    SET v = REPLACE(v, 'ô', 'o');
-    SET v = REPLACE(v, 'õ', 'o');
-    SET v = REPLACE(v, 'ö', 'o');
-    SET v = REPLACE(v, 'ú', 'u');
-    SET v = REPLACE(v, 'ù', 'u');
-    SET v = REPLACE(v, 'û', 'u');
-    SET v = REPLACE(v, 'ü', 'u');
-    SET v = REPLACE(v, 'ç', 'c');
-    SET v = REPLACE(v, 'ñ', 'n');
-    RETURN TRIM(v);
-END$$
 
 CREATE PROCEDURE buscar_estudos_para_aula(
     IN p_tema VARCHAR(200),
@@ -110,14 +90,18 @@ BEGIN
     DECLARE v_limite INT;
     DECLARE v_guard INT DEFAULT 0;
 
-    SET v_tema = TRIM(sem_acento(p_tema));
+    SET v_tema = LOWER(TRIM(IFNULL(p_tema, '')));
     IF v_tema = '' THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Tema obrigatório';
     END IF;
 
     SET v_rest = CONCAT(
         REPLACE(
-            sem_acento(IFNULL(NULLIF(TRIM(p_grupos), ''), 'pilates,fisioterapia,mobilidade,forca')),
+            REPLACE(
+                LOWER(IFNULL(NULLIF(TRIM(p_grupos), ''), 'pilates,fisioterapia,mobilidade,forca')),
+                'ç',
+                'c'
+            ),
             ' ',
             ''
         ),
@@ -162,7 +146,7 @@ BEGIN
             ELSE CONCAT(LEFT(COALESCE(ref.resumo, e.brief_summary), 800), '...')
         END AS resumo,
         COALESCE(ref.link_pubmed, e.url) AS link
-    FROM estudo AS e
+    FROM etl_estudo AS e
     LEFT JOIN (
         SELECT
             nct_id,
@@ -182,7 +166,7 @@ BEGIN
                     ano DESC,
                     pmid
             ) AS rn
-        FROM referencia
+        FROM etl_referencia
         WHERE busca_status <> 'nao_encontrado'
     ) AS ref
         ON ref.nct_id = e.nct_id
@@ -190,7 +174,7 @@ BEGIN
     WHERE MATCH(e.texto_busca) AGAINST (v_tema IN NATURAL LANGUAGE MODE)
       AND EXISTS (
             SELECT 1
-            FROM estudo_grupo AS g
+            FROM etl_estudo_grupo AS g
             WHERE g.nct_id = e.nct_id
               AND FIND_IN_SET(g.grupo, v_grupos)
       )
