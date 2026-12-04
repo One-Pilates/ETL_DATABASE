@@ -54,6 +54,7 @@ No Windows sem Git Bash, use `copy .env.example .env`. Abra o `.env` e preencha.
 | `SSH_PASSWORD` ou `SSH_KEY_PATH` | Senha do SSH ou caminho da chave privada |
 | `MYSQL_APP_USER`, `MYSQL_APP_HOST` | Opcional. Conta da aplicação que recebe `EXECUTE` na procedure depois de cada carga |
 | `NCBI_EMAIL`, `NCBI_API_KEY` | Opcional. Com a chave da NCBI, a busca na PubMed fica cerca de três vezes mais rápida |
+| `AACT_API_KEY` | Chave da API de snapshots da AACT, criada em Settings no site da AACT. Com ela, a pipeline baixa o flat file mais recente sozinha. Sem ela, baixe o zip à mão (veja o passo 5) |
 
 Um exemplo com túnel SSH:
 
@@ -82,7 +83,7 @@ O teste conecta, cria, indexa, renomeia e apaga uma tabela `etl_teste` e cria e 
 
 ### 5. Rodar
 
-> **Download da AACT com login:** desde outubro de 2026, o link público do snapshot responde `410 Gone`. Entre em https://aact.ctti-clinicaltrials.org, baixe o flat file mais recente (`AAAAMMDD_export_ctgov.zip`) e salve em `data/downloads/`. Quando não consegue baixar sozinha, a pipeline usa o zip mais recente dessa pasta.
+> **Download da AACT:** desde outubro de 2026, o link público do snapshot responde `410 Gone`. Com `AACT_API_KEY` no `.env`, a pipeline usa a API de snapshots da AACT. Sem a chave, entre em https://aact.ctti-clinicaltrials.org, baixe o flat file mais recente (`AAAAMMDD_export_ctgov.zip`) e salve em `data/downloads/`. A pipeline usa o zip mais recente dessa pasta quando não consegue baixar.
 
 ```bash
 py pipeline/run.py
