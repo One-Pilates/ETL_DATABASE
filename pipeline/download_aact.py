@@ -155,17 +155,44 @@ def _keep_local(reason: str) -> tuple[str, bool] | None:
     return name, False
 
 
+def newest_local_zip() -> Path | None:
+    """Zip baixado à mão (a AACT passou a exigir login) em data/downloads."""
+    zips = sorted(DOWNLOAD_DIR.glob("*_export_ctgov.zip"))
+    return zips[-1] if zips else None
+
+
+def _use_local_zip(previous: str) -> tuple[str, bool] | None:
+    zip_path = newest_local_zip()
+    if zip_path is None:
+        return None
+    name = zip_path.name
+    if previous == name and local_files_ready():
+        print(f"snapshot já está na máquina: {name}", flush=True)
+        return name, False
+    print(f"usando o zip baixado manualmente: {name}", flush=True)
+    extract(zip_path)
+    write_snapshot(name)
+    return name, previous != name
+
+
 def ensure_sources() -> tuple[str, bool]:
     """Devolve o nome do snapshot e se ele mudou em relação à última carga."""
     previous = read_snapshot()
     try:
         stamp = latest_stamp()
-    except (URLError, TimeoutError, OSError) as error:
-        kept = _keep_local(f"Rede indisponível ({error}).")
+    except (URLError, TimeoutError, OSError, RuntimeError) as error:
+        # Desde out/2026 o download público da AACT responde 410 e exige login:
+        # o zip baixado à mão em data/downloads vale mais que os txt antigos.
+        local = _use_local_zip(previous)
+        if local is not None:
+            return local
+        kept = _keep_local(f"AACT indisponível ({error}).")
         if kept is not None:
             return kept
         raise SystemExit(
-            "Não foi possível consultar a AACT e os txt locais não estão completos."
+            "Não foi possível baixar da AACT, que agora exige login. Baixe o flat file "
+            "(AAAAMMDD_export_ctgov.zip) em https://aact.ctti-clinicaltrials.org e salve em "
+            f"{DOWNLOAD_DIR}."
         ) from error
 
     name = snapshot_name(stamp)

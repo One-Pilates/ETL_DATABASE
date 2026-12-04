@@ -82,6 +82,8 @@ O teste conecta, cria, indexa, renomeia e apaga uma tabela `etl_teste` e cria e 
 
 ### 5. Rodar
 
+> **Download da AACT com login:** desde outubro de 2026, o link público do snapshot responde `410 Gone`. Entre em https://aact.ctti-clinicaltrials.org, baixe o flat file mais recente (`AAAAMMDD_export_ctgov.zip`) e salve em `data/downloads/`. Quando não consegue baixar sozinha, a pipeline usa o zip mais recente dessa pasta.
+
 ```bash
 py pipeline/run.py
 ```
