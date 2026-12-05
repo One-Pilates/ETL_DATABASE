@@ -255,9 +255,9 @@ def load_gold(duck: duckdb.DuckDBPyConnection) -> dict[str, list[tuple]]:
             qtd_artigos_pubmed,
             url,
             CAST(_gold_at AS TIMESTAMP) AS gold_at,
-            list_transform(conditions, x -> x.name) AS condicoes,
-            list_transform(conditions, x -> x.name_normalized) AS condicoes_norm,
-            list_transform(interventions, x -> x.name) AS intervencoes,
+            list_transform(conditions, lambda x: x.name) AS condicoes,
+            list_transform(conditions, lambda x: x.name_normalized) AS condicoes_norm,
+            list_transform(interventions, lambda x: x.name) AS intervencoes,
             mesh_terms,
             grupos
         FROM gold.estudos

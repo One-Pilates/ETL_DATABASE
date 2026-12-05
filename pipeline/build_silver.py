@@ -123,13 +123,13 @@ def age_years(num: str, unit: str) -> str:
 
 
 def dedup(items: str) -> str:
-    return f"list_filter({items}, (x, i) -> list_position({items}, x) = i)"
+    return f"list_filter({items}, lambda x, i: list_position({items}, x) = i)"
 
 
 def conditions_sql() -> str:
     src = "coalesce(conditions, CAST([] AS STRUCT(name VARCHAR)[]))"
     items = f"""
-    list_transform({src}, x -> struct_pack(
+    list_transform({src}, lambda x: struct_pack(
         name := nullif(trim(x.name), ''),
         name_normalized := nullif(trim(regexp_replace(
             rtrim(lower(trim(x.name)), '.'), chr(92) || 's+', ' ', 'g'
@@ -145,7 +145,7 @@ def interventions_sql() -> str:
         "intervention_type VARCHAR, name VARCHAR, description VARCHAR)[]))"
     )
     items = f"""
-    list_transform({src}, x -> struct_pack(
+    list_transform({src}, lambda x: struct_pack(
         intervention_type := upper(nullif(trim(x.intervention_type), '')),
         name := nullif(trim(x.name), ''),
         description := {rich("x.description")}
@@ -160,7 +160,7 @@ def sponsors_sql() -> str:
         "agency_class VARCHAR, lead_or_collaborator VARCHAR, name VARCHAR)[]))"
     )
     items = f"""
-    list_transform({src}, x -> struct_pack(
+    list_transform({src}, lambda x: struct_pack(
         agency_class := upper(nullif(trim(x.agency_class), '')),
         lead_or_collaborator := upper(nullif(trim(x.lead_or_collaborator), '')),
         name := {collapse("x.name")}
@@ -172,7 +172,7 @@ def sponsors_sql() -> str:
 def countries_sql() -> str:
     src = "coalesce(countries, CAST([] AS STRUCT(name VARCHAR, removed VARCHAR)[]))"
     items = f"""
-    list_transform({src}, x -> struct_pack(
+    list_transform({src}, lambda x: struct_pack(
         name := nullif(trim(x.name), ''),
         removed := CASE lower(nullif(trim(x.removed), ''))
             WHEN 't' THEN TRUE
@@ -190,7 +190,7 @@ def mesh_sql() -> str:
         "mesh_term VARCHAR, mesh_type VARCHAR)[]))"
     )
     items = f"""
-    list_transform({src}, x -> struct_pack(
+    list_transform({src}, lambda x: struct_pack(
         mesh_term := nullif(trim(x.mesh_term), ''),
         mesh_type := nullif(trim(x.mesh_type), ''),
         mesh_term_normalized := lower(nullif(trim(x.mesh_term), ''))
@@ -252,7 +252,7 @@ def build_estudos_sql() -> str:
             WHEN typed.phase IS NULL THEN CAST([] AS VARCHAR[])
             ELSE list_filter(
                 [{phase_list}],
-                p -> list_contains(string_split(typed.phase, '/'), p)
+                lambda p: list_contains(string_split(typed.phase, '/'), p)
             )
         END AS phases,
         typed.start_date,
@@ -279,8 +279,8 @@ def build_estudos_sql() -> str:
         typed.conditions,
         typed.interventions,
         typed.mesh_terms,
-        list_filter(typed.sponsors, x -> x.lead_or_collaborator = 'LEAD') AS lead_sponsors,
-        list_filter(typed.countries, x -> x.removed IS NOT TRUE) AS countries_current,
+        list_filter(typed.sponsors, lambda x: x.lead_or_collaborator = 'LEAD') AS lead_sponsors,
+        list_filter(typed.countries, lambda x: x.removed IS NOT TRUE) AS countries_current,
         typed.were_results_reported,
         coalesce(regexp_full_match(typed.nct_id, '^NCT[0-9]{{8}}$'), FALSE) AS nct_id_valido,
         typed._ingested_at,

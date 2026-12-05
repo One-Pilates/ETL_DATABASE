@@ -201,8 +201,8 @@ def build_estudos_sql() -> str:
         s.conditions,
         s.interventions,
         list_filter(
-            list_distinct(list_transform(s.mesh_terms, x -> x.mesh_term)),
-            x -> x IS NOT NULL
+            list_distinct(list_transform(s.mesh_terms, lambda x: x.mesh_term)),
+            lambda x: x IS NOT NULL
         ) AS mesh_terms,
         g.grupos,
         coalesce(a.qtd_artigos_pubmed, 0) AS qtd_artigos_pubmed,
